@@ -25,6 +25,10 @@ function makePlayer(team, role, number, homeX, homeY) {
     team, role, number,
     x: homeX, y: homeY, homeX, homeY,
     vx: 0, vy: 0,
+    // Facing (radians) and speed are renderer inputs: they drive the
+    // sprite's direction and run-cycle, so they are kept up to date in step().
+    facing: team === TEAM_HOME ? 0 : Math.PI,
+    speed: 0,
     stamina: 100, hasBall: false,
     celebrate: 0,
   };
@@ -59,6 +63,9 @@ export function createWorld(random) {
     shotCharge: 0,
     message: '',
     seed: 0,
+    // Steps the ball has been travelling fast toward a goal. The keeper
+    // only starts his dive after this passes a reaction delay (below).
+    fastBallSteps: 0,
   };
   let goalPause = 0;
 
@@ -104,39 +111,63 @@ export function createWorld(random) {
     return player.team === TEAM_HOME ? state.scoreHome : state.scoreAway;
   }
 
-  function nearestTeammate(player) {
-    let best = null;
-    let bestDist = Infinity;
-    for (const mate of state.players) {
-      if (mate.team !== player.team || mate === player) continue;
-      const d = dist(mate, player);
-      if (d < bestDist) { bestDist = d; best = mate; }
-    }
-    return best;
-  }
-
   function kickBall(player, tx, ty, power) {
     const angle = Math.atan2(ty - state.ball.y, tx - state.ball.x);
     state.ball.vx = Math.cos(angle) * power;
     state.ball.vy = Math.sin(angle) * power;
     state.ball.lastTouch = player;
+    // The kicker may not re-trap his own kick: the holder check runs
+    // in the same step, before the ball has moved, so without this a
+    // pass at 380 speed is instantly re-grabbed and never leaves his
+    // feet (a keeper could "pass" forever while standing still).
+    state.ball.noGrab = player;
+    state.ball.noGrabSteps = 6;
     player.hasBall = false;
     return EVENT_KICK;
   }
 
   function shoot(player) {
     const goalX = player.team === TEAM_HOME ? PITCH.x + PITCH.width : PITCH.x;
+    const goalY = PITCH.y + PITCH.height / 2;
     const distToGoal = Math.abs(player.x - goalX);
-    // Long shots spray wide; a charged, close shot is far more accurate.
-    const spread = (distToGoal / PITCH.width) * 110 * (1 - state.shotCharge * 0.6);
-    const goalY = PITCH.y + PITCH.height / 2 + (random() - 0.5) * (GOAL.height * 0.7 + spread);
-    return kickBall(player, goalX, goalY, SHOOT_POWER * (0.85 + state.shotCharge * 0.5));
+    // Aim for the far corner from the keeper: a shot straight at a
+    // keeper who is already set is a save. The keeper (below) cannot
+    // cover the extreme corners on a fast ball, so a placed shot scores.
+    const gk = state.players.find((p) => p.team !== player.team && p.role === 'GK');
+    const corner = gk && gk.y > goalY ? -1 : 1;
+    // The home striker's power comes from how long Space was held; AI
+    // players strike with a solid 0.7 charge instead of a tap.
+    const charge = player === state.players[4] ? state.shotCharge : 0.7;
+    // Target the corner at the BACK of the net (goal line + goal depth):
+    // aiming at the line itself lets the ball drift outside the mouth
+    // by the time it reaches the back and bounce off the wall instead.
+    const targetY = goalY + corner * 64 + (random() - 0.5) * 8;
+    const backX = goalX + (player.team === TEAM_HOME ? GOAL.width : -GOAL.width);
+    const frac = (goalX - state.ball.x) / (backX - state.ball.x);
+    const aimY = state.ball.y + (targetY - state.ball.y) * frac;
+    // A charged, close shot is far more accurate than a long hopeful one.
+    const spread = (distToGoal / PITCH.width) * 40 * (1 - charge * 0.6);
+    return kickBall(player, goalX, aimY + (random() - 0.5) * spread, SHOOT_POWER * (0.85 + charge * 0.5));
   }
 
+  // Pass to the teammate who is most open AND most advanced, not just
+  // the nearest: a forward pass that actually progresses the attack.
   function passBall(player) {
-    const mate = nearestTeammate(player);
-    if (!mate) return 0;
-    return kickBall(player, mate.x, mate.y, PASS_POWER);
+    const theirGoalX = player.team === TEAM_HOME ? PITCH.x + PITCH.width : PITCH.x;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const mate of state.players) {
+      if (mate.team !== player.team || mate === player) continue;
+      const forward = player.team === TEAM_HOME ? mate.x - player.x : player.x - mate.x;
+      let nearestOpp = Infinity;
+      for (const opp of state.players) {
+        if (opp.team !== player.team) nearestOpp = Math.min(nearestOpp, dist(opp, mate));
+      }
+      const score = forward * 1.2 + Math.min(nearestOpp, 140) - dist(mate, player) * 0.25;
+      if (score > bestScore) { bestScore = score; best = mate; }
+    }
+    if (!best) return 0;
+    return kickBall(player, best.x, best.y, PASS_POWER);
   }
 
   // One AI player, one step. Keepers stay near their goal and dive at the
@@ -153,21 +184,45 @@ export function createWorld(random) {
     let ty = player.homeY;
     let speed = PLAYER_SPEED * 0.82;
     if (player.role === 'GK') {
+      // Hold the goal line: track the ball's height slowly, dive fast
+      // along the line when a shot is coming. A keeper who charges off
+      // his line at every fast ball abandons the goal behind him — the
+      // next shot then goes into an open net. Only come off the line
+      // for a slow loose ball right in front of him.
       tx = myGoalX + (player.team === TEAM_HOME ? 26 : -26);
-      // A keeper cannot mirror the ball: it tracks slowly, so a shot
-      // placed away from it scores, and only dives fast at close range.
       ty = clamp(ball.y, goalY - GOAL.height / 2, goalY + GOAL.height / 2);
       speed = PLAYER_SPEED * 0.72;
+      const ballSpeed = Math.hypot(ball.vx, ball.vy);
       const ballTowardGoal = player.team === TEAM_HOME ? ball.vx < -150 : ball.vx > 150;
-      if (dist(player, ball) < 120 && ballTowardGoal) speed = PLAYER_SPEED * 1.25;
-      if (dist(player, ball) < 120) { tx = ball.x; ty = ball.y; }
+      // Dive — but only after a reaction delay: a keeper who is already
+      // moving the instant a shot is struck, at 277 px/s, converges on
+      // every ball. With ~0.17 s to react, a placed shot to the far
+      // post beats him; a tame one does not. The dive is also capped
+      // (±28) so the extreme corners stay open.
+      if (ballTowardGoal && ballSpeed > 250 && state.fastBallSteps > 3) {
+        speed = PLAYER_SPEED * 1.35;
+        ty = clamp(ball.y, goalY - 38, goalY + 38);
+      }
+      if (dist(player, ball) < 45 && ballSpeed < 250) {
+        tx = ball.x; ty = ball.y; speed = PLAYER_SPEED * 1.1;
+      }
     } else if (player.hasBall) {
-      tx = theirGoalX;
-      ty = goalY + (random() - 0.5) * 60;
-      if (Math.abs(ball.x - theirGoalX) < 240) {
+      // Only shoot from a real chance: central-ish and within range.
+      // Otherwise dribble toward a shooting spot, or pass if pressed.
+      // The pass is a slow decision (~once a second of sustained
+      // pressure), not a coin flip every step: at 50% a step the ball
+      // ping-ponged between teammates and no attack ever developed.
+      const distGoal = Math.abs(ball.x - theirGoalX);
+      const angleOff = Math.abs(ball.y - goalY) / Math.max(1, distGoal);
+      if (distGoal < 260 && angleOff < 0.55) {
         shoot(player);
         return;
       }
+      const pressed = state.players.some((o) => o.team !== player.team && dist(o, player) < 30);
+      if (pressed && random() < 0.06) { passBall(player); return; }
+      tx = theirGoalX - (player.team === TEAM_HOME ? 190 : -190);
+      ty = goalY + (random() - 0.5) * 40;
+      speed = PLAYER_SPEED * 0.9;
     } else if (dist(player, ball) < 260 || state.players.every((p) => !p.hasBall)) {
       // Only the nearest teammate chases a loose ball; the rest hold shape
       // so the team does not collapse into one pile on top of it.
@@ -280,8 +335,8 @@ export function createWorld(random) {
     const speed = sprinting ? SPRINT_SPEED : PLAYER_SPEED;
     striker.vx = mx * speed;
     striker.vy = my * speed;
-    if (sprinting) striker.stamina = Math.max(0, striker.stamina - dt * 26);
-    else striker.stamina = Math.min(100, striker.stamina + dt * 12);
+    if (sprinting) striker.stamina = Math.max(0, striker.stamina - dt * 20);
+    else striker.stamina = Math.min(100, striker.stamina + dt * 16);
     if (control.charge) state.shotCharge = Math.min(1, state.shotCharge + dt * 1.4);
     if (control.pass && striker.hasBall) events |= passBall(striker);
     if (control.shootRelease && striker.hasBall) {
@@ -290,6 +345,12 @@ export function createWorld(random) {
     } else if (!control.charge) {
       state.shotCharge = Math.max(0, state.shotCharge - dt * 3);
     }
+    // Reaction clock: how long the ball has been travelling fast
+    // toward a goal. The keeper reads this (below) — he does not
+    // start diving the instant a shot is struck.
+    const ballSpeedNow = Math.hypot(state.ball.vx, state.ball.vy);
+    const towardEitherGoal = state.ball.vx > 250 || state.ball.vx < -250;
+    state.fastBallSteps = (ballSpeedNow > 300 && towardEitherGoal) ? state.fastBallSteps + 1 : 0;
     // Everyone else thinks for themselves.
     for (let i = 0; i < state.players.length; i += 1) {
       if (i !== 4) aiStep(state.players[i], dt);
@@ -299,6 +360,10 @@ export function createWorld(random) {
     for (const p of state.players) {
       p.x = clamp(p.x + p.vx * dt, PITCH.x + PLAYER_RADIUS, PITCH.x + PITCH.width - PLAYER_RADIUS);
       p.y = clamp(p.y + p.vy * dt, PITCH.y + PLAYER_RADIUS, PITCH.y + PITCH.height - PLAYER_RADIUS);
+      // Keep facing + speed fresh for the renderer (sprite direction,
+      // run-cycle). Facing only changes while actually moving.
+      p.speed = Math.hypot(p.vx, p.vy);
+      if (p.speed > 12) p.facing = Math.atan2(p.vy, p.vx);
       if (p.celebrate > 0) p.celebrate -= dt;
     }
     for (let i = 0; i < state.players.length; i += 1) {
@@ -321,27 +386,52 @@ export function createWorld(random) {
     }
     // The ball sticks to whoever touches it first; a moving player dribbles.
     // A fast ball can still be blocked — but only by a player in front of
-    // its path, never by one standing behind it as it flies past.
+    // its path, never by one standing behind it as it flies past, and
+    // never by the player who just kicked it (he would otherwise block
+    // his own shot in the same step, when the integration moves him onto
+    // the ball he has just struck).
     const ball = state.ball;
     const ballSpeed = Math.hypot(ball.vx, ball.vy);
     if (ballSpeed > 300) {
       for (const p of state.players) {
+        if (p === ball.lastTouch) continue;
         const toPlayer = { x: p.x - ball.x, y: p.y - ball.y };
         const ahead = (ball.vx * toPlayer.x + ball.vy * toPlayer.y) > 0;
-        if (!ahead || dist(p, ball) >= PLAYER_RADIUS + BALL_RADIUS + 4) continue;
+        if (!ahead) continue;
         const towardGoal = p.team === TEAM_HOME ? ball.vx < -150 : ball.vx > 150;
         if (p.role === 'GK' && towardGoal) {
-          ball.vx = 0; ball.vy = 0;
-          p.hasBall = true;
-          ball.x = p.x; ball.y = p.y;
-        } else {
-          ball.vx = -ball.vx * 0.35 + (random() - 0.5) * 120;
-          ball.vy = -ball.vy * 0.35 + (random() - 0.5) * 120;
+          // A keeper in the neighbourhood of a fast ball either makes
+          // the save or misjudges it — a coin flip, not geometry alone.
+          // (Geometry alone made corner shots all-or-nothing: his dive
+          // cap left the posts open, so every placed shot scored.)
+          // Within 60px he is close enough to attempt the save.
+          if (dist(p, ball) >= 60) continue;
+          if (random() < 0.45) continue; // misjudged — the ball flies on
+          if (random() < 0.45) {
+            // A clean catch: smother the ball and clear it upfield.
+            ball.vx = 0; ball.vy = 0;
+            p.hasBall = true;
+            ball.x = p.x; ball.y = p.y;
+          } else {
+            // A save: the ball spills WIDE, to the wings — never
+            // straight back to the shooter's feet, or the same striker
+            // shoots again on the rebound every two seconds.
+            ball.vx = -ball.vx * 0.25;
+            ball.vy = (random() < 0.5 ? -1 : 1) * (180 + random() * 120);
+          }
+          break;
         }
+        // An outfielder's challenge: a fast ball can still be blocked,
+        // and it too spills wide rather than back up the pitch.
+        const blockDist = PLAYER_RADIUS + BALL_RADIUS + 4;
+        if (dist(p, ball) >= blockDist) continue;
+        ball.vx = -ball.vx * 0.2 + (random() - 0.5) * 80;
+        ball.vy = (random() < 0.5 ? -1 : 1) * (150 + random() * 120);
         break;
       }
     }
     // Tackles: an opponent right on top of the ball carrier can knock it loose.
+    // The tackled carrier may not instantly re-trap it either.
     const carrier = state.players.find((p) => p.hasBall);
     if (carrier) {
       for (const opp of state.players) {
@@ -351,12 +441,16 @@ export function createWorld(random) {
           ball.vy = (random() - 0.5) * 260;
           ball.x = carrier.x + ball.vx * 0.05;
           ball.y = carrier.y + ball.vy * 0.05;
+          ball.noGrab = carrier;
+          ball.noGrabSteps = 6;
           break;
         }
       }
     }
+    if (state.ball.noGrabSteps > 0) state.ball.noGrabSteps -= 1;
     let holder = null;
     for (const p of state.players) {
+      if (p === state.ball.noGrab && state.ball.noGrabSteps > 0) continue;
       if (dist(p, ball) < PLAYER_RADIUS + BALL_RADIUS + 2) { holder = p; break; }
     }
     if (holder && Math.hypot(ball.vx, ball.vy) < 420) {

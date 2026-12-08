@@ -8,7 +8,7 @@
 // twice and sets window.__shotReady for a screenshot.
 import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_GOAL_AWAY, EVENT_GOAL_HOME, EVENT_OVER } from './world.js';
+import { createWorld, EVENT_GOAL_AWAY, EVENT_GOAL_HOME, EVENT_KICK, EVENT_OVER } from './world.js';
 import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PASS, ACTION_PAUSE, createInput } from './input.js';
 import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { createAudio } from './audio.js';
@@ -97,6 +97,7 @@ function runGame() {
       shootRelease: input.takeShootRelease(),
       click,
     }, false);
+    if (events & EVENT_KICK) audio.kick(world.state.shotCharge);
     if (events & (EVENT_GOAL_HOME | EVENT_GOAL_AWAY)) {
       audio.goal();
       announce(world.state.goalText);
